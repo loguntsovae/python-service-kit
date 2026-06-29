@@ -29,7 +29,7 @@ def create_app() -> FastAPI:
     app.include_router(health_router)
 
     if settings.metrics_enabled:
-        app.add_route("/metrics", lambda request: metrics_endpoint())
+        app.add_route("/metrics", lambda _: metrics_endpoint())
 
     return app
 

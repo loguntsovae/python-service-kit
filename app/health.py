@@ -1,4 +1,5 @@
 from fastapi import APIRouter
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from app.db import check_db_connection
 
@@ -20,15 +21,13 @@ async def liveness() -> HealthResponse:
     return HealthResponse(status="ok")
 
 
-@router.get("/ready", response_model=ReadyResponse, tags=["observability"])
-async def readiness() -> ReadyResponse:
+@router.get("/ready", tags=["observability"])
+async def readiness():
     """Readiness probe — returns 200 only when all dependencies are reachable."""
     checks: dict[str, str] = {}
     db_ok = await check_db_connection()
     checks["database"] = "ok" if db_ok else "error"
 
-    if all(v == "ok" for v in checks.values()):
-        return ReadyResponse(status="ok", checks=checks)
-
-    from fastapi import HTTPException
-    raise HTTPException(status_code=503, detail=ReadyResponse(status="degraded", checks=checks).model_dump())
+    payload = ReadyResponse(status="ok" if all(v == "ok" for v in checks.values()) else "degraded", checks=checks)
+    status_code = 200 if payload.status == "ok" else 503
+    return JSONResponse(status_code=status_code, content=payload.model_dump())

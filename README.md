@@ -1,76 +1,85 @@
 # python-service-kit
 
-A production-ready FastAPI microservice template with batteries included. Clone it, rename the service, and start building — the observability, health probing, and Kubernetes plumbing are already wired up.
+[![CI](https://github.com/loguntsovae/python-service-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/loguntsovae/python-service-kit/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.12-blue.svg)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688.svg)
+![Kubernetes](https://img.shields.io/badge/K8s-ready-326ce5.svg)
 
-## Features
+**Production-ready FastAPI microservice template.** Clone, rename, build features — structured logging, Prometheus metrics, health probes, and Kubernetes manifests are already wired up.
 
-- Structured JSON logging via structlog with automatic correlation ID propagation through all log lines
-- Prometheus metrics middleware: request counts, latencies, and active request gauge out of the box
-- Liveness and readiness probes with separate semantics (see Architecture Decisions below)
-- Correlation ID and Request ID headers propagated end-to-end
-- Async SQLAlchemy 2.0 session management with connection pool tuning
-- Type-safe configuration via pydantic-settings — misconfiguration fails at startup, not at runtime
-- Kubernetes manifests: Deployment, Service, HorizontalPodAutoscaler
-- GitHub Actions CI with coverage reporting
+**~2,000 req/s on a laptop, p50 12 ms — through the full middleware stack and a real Postgres round-trip:**
 
-## Quick Start
+![Latency distribution under load](docs/img/latency.png)
+
+## What's inside
+
+| Concern | Solution |
+|---|---|
+| **Logging** | structlog → JSON lines, `correlation_id` auto-propagated via contextvars |
+| **Metrics** | Prometheus: request count, latency histogram, in-flight gauge — at `/metrics` |
+| **Health** | `/health` (liveness) and `/ready` (readiness) with **different semantics** — see below |
+| **Config** | pydantic-settings — bad config kills the process **at startup**, not mid-request |
+| **DB** | Async SQLAlchemy 2.0, tuned connection pool |
+| **Deploy** | Dockerfile (non-root, multi-stage) + K8s Deployment / Service / HPA |
+
+## Request flow
+
+```mermaid
+flowchart LR
+    C[Client] --> M[ObservabilityMiddleware<br/>correlation_id + metrics + timing]
+    M --> H["/health — liveness"]
+    M --> R["/ready — readiness<br/>checks Postgres"]
+    M --> B[your endpoints]
+    M -.-> P[(Prometheus<br/>/metrics)]
+    B --> D[(PostgreSQL<br/>async pool)]
+```
+
+**One correlation ID, every log line** — pass `X-Correlation-ID` (or let the service generate one) and grep the whole request story:
+
+![Structured logs with correlation ID](docs/img/logs.svg)
+
+## Quick start
 
 ```bash
 git clone git@github.com:loguntsovae/python-service-kit.git my-service
-cd my-service
-cp .env.example .env
+cd my-service && cp .env.example .env
 pip install -e ".[test]"
 uvicorn app.main:app --reload
 ```
 
-The service starts on `http://localhost:8000`.
-
-- `GET /health` — liveness probe
-- `GET /ready` — readiness probe
-- `GET /metrics` — Prometheus metrics
-
-## Running Tests
-
 ```bash
-pytest tests/ -v --cov=app --cov-report=term-missing
+pytest tests/ -v --cov=app    # 3 tests, <1s
 ```
 
-## Architecture Decisions
+## Architecture decisions
 
-### structlog for logging
+**Liveness ≠ readiness.** `/health` returns 200 while the process is alive — K8s restarts the pod when it fails. `/ready` checks real dependencies (Postgres) — K8s stops routing traffic but does **not** restart. When a downstream dies, pods go *unready* instead of crash-looping. That distinction prevents cascading failures.
 
-structlog outputs newline-delimited JSON by default and uses Python's contextvars to carry the request context (request_id, correlation_id, method, path) into every log line emitted during a request — including lines from deep inside business logic. No need to thread a logger or context object through function arguments.
+**Fail at startup, not at 3 a.m.** pydantic-settings validates every env var's type before the app starts. A missing `DATABASE_URL` or non-integer `DB_POOL_SIZE` exits immediately with a clear error instead of surfacing 10 minutes into production traffic.
 
-### Liveness vs. readiness separation
+**contextvars over parameter-threading.** structlog carries `request_id` / `correlation_id` into every log line emitted anywhere in the request — including deep business logic — without passing a logger through function signatures.
 
-`/health` answers the question "is the process alive?" — it always returns 200 as long as the Python process is running. Kubernetes restarts pods whose liveness probe fails.
+**Non-root container.** Runs as UID 1000; `runAsNonRoot: true` compatible. A container escape from root is an incident, from UID 1000 it's a bad day.
 
-`/ready` answers "can this pod serve traffic?" — it checks real dependencies (database, etc.). Kubernetes stops routing requests to pods whose readiness probe fails without restarting them. This prevents cascading failures when a downstream dependency goes down: pods become temporarily unready rather than crash-looping.
-
-### Non-root Dockerfile
-
-The container runs as UID 1000. Kubernetes security policies commonly require `runAsNonRoot: true`, and running as root inside a container unnecessarily widens the blast radius of a container escape. The Dockerfile creates a dedicated `app` user and switches to it before the CMD.
-
-### Pydantic Settings for configuration
-
-`pydantic-settings` reads environment variables (and optionally a `.env` file) and validates every field's type before the application starts. If `DATABASE_URL` is missing or `DB_POOL_SIZE` is not an integer, the process exits immediately with a descriptive error rather than failing 10 minutes into a request. `.env.example` documents every supported variable.
-
-## Project Structure
+## Project structure
 
 ```
 app/
-  config.py      — Settings loaded from environment
-  logging.py     — structlog configuration
+  config.py      — settings from environment (validated at startup)
+  logging.py     — structlog JSON configuration
   metrics.py     — Prometheus counters, histograms, gauge
   middleware.py  — ObservabilityMiddleware (metrics + correlation IDs)
-  health.py      — /health and /ready endpoints
-  db.py          — Async SQLAlchemy engine and session factory
-  main.py        — FastAPI app factory and lifespan handler
-tests/
-  conftest.py    — ASGI test client fixture
-  test_health.py — Health probe tests
-k8s/
-  deployment.yaml
-  service.yaml
-  hpa.yaml
+  health.py      — /health and /ready
+  db.py          — async SQLAlchemy engine + session factory
+  main.py        — app factory and lifespan
+k8s/             — Deployment, Service, HPA
+tests/           — ASGI test client, probe tests
+```
+
+## Reproduce the benchmark
+
+```bash
+docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=pw -e POSTGRES_DB=service postgres:16-alpine
+DATABASE_URL=postgresql+asyncpg://postgres:pw@localhost:5432/service uvicorn app.main:app
+# then: 5000 requests, 32 concurrent against /ready (numbers above are from an M-series MacBook)
 ```
